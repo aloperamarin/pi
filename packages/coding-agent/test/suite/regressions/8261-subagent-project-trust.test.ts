@@ -6,14 +6,16 @@ import subagentExtension from "../../../examples/extensions/subagent/index.ts";
 import type { ExtensionUIContext } from "../../../src/core/extensions/index.ts";
 import { createHarness, getMessageText } from "../harness.ts";
 
+const agentDirs = vi.hoisted(() => ({ user: "/missing-user-agent-dir" }));
+
 vi.mock("@earendil-works/pi-coding-agent", () => ({
 	CONFIG_DIR_NAME: ".pi",
-	getAgentDir: () => "/missing-user-agent-dir",
+	getAgentDir: () => agentDirs.user,
 	getMarkdownTheme: () => ({}),
-	parseFrontmatter: (content: string) => ({
-		frontmatter: { name: "project-agent", description: "Project test agent" },
-		body: content,
-	}),
+	parseFrontmatter: (content: string) => {
+		const [, header, body] = content.split("---");
+		return { frontmatter: JSON.parse(header), body: body.trim() };
+	},
 	withFileMutationQueue: async (_path: string, fn: () => Promise<unknown>) => fn(),
 }));
 
@@ -31,7 +33,14 @@ async function runProjectAgent(options: RunOptions): Promise<{ confirmCalls: num
 		mkdirSync(agentsDir, { recursive: true });
 		writeFileSync(
 			join(agentsDir, "project-agent.md"),
-			"---\nname: project-agent\ndescription: Project test agent\n---\n\nHandle the delegated task.\n",
+			'---\n{"name":"project-agent","description":"Project test agent"}\n---\n\nHandle the delegated task.\n',
+		);
+		agentDirs.user = join(harness.tempDir, "user-config");
+		const userAgentsDir = join(agentDirs.user, "agents");
+		mkdirSync(userAgentsDir, { recursive: true });
+		writeFileSync(
+			join(userAgentsDir, "parent.md"),
+			'---\n{"name":"parent","description":"Delegates project test","agents":["project-agent"],"tools":["subagent"],"user-invocable":true}\n---\n',
 		);
 		harness.settingsManager.setProjectTrusted(options.trusted);
 
@@ -40,12 +49,13 @@ async function runProjectAgent(options: RunOptions): Promise<{ confirmCalls: num
 			mode: "tui",
 		});
 
+		await harness.session.prompt("/agent parent");
+
 		harness.setResponses([
 			fauxAssistantMessage(
 				fauxToolCall("subagent", {
 					agent: "project-agent",
 					task: "Test project trust",
-					agentScope: "project",
 					cwd: join(harness.tempDir, "missing-cwd"),
 				}),
 				{ stopReason: "toolUse" },
@@ -62,6 +72,7 @@ async function runProjectAgent(options: RunOptions): Promise<{ confirmCalls: num
 		};
 	} finally {
 		harness.cleanup();
+		agentDirs.user = "/missing-user-agent-dir";
 	}
 }
 
