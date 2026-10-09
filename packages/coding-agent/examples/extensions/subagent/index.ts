@@ -16,12 +16,14 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
 	type ExtensionAPI,
+	type ExtensionContext,
 	getAgentDir,
 	getMarkdownTheme,
 	withFileMutationQueue,
@@ -32,6 +34,7 @@ import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
+const MAX_AGENT_DEPTH = 3;
 const COLLAPSED_ITEM_COUNT = 10;
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
 
@@ -269,6 +272,13 @@ interface DispatchDefaults {
 	thinkingLevel?: ThinkingLevel;
 }
 
+interface ChildAgentContext {
+	name: string;
+	source: "user" | "project";
+	filePath: string;
+	depth: number;
+}
+
 async function runSingleAgent(
 	defaultCwd: string,
 	dispatchDefaults: DispatchDefaults,
@@ -280,6 +290,7 @@ async function runSingleAgent(
 	signal: AbortSignal | undefined,
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
+	childDepth: number,
 ): Promise<SingleResult> {
 	const agent = agents.find((a) => a.name === agentName);
 
@@ -297,7 +308,22 @@ async function runSingleAgent(
 		};
 	}
 
-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
+	const childContext: ChildAgentContext = {
+		name: agent.name,
+		source: agent.source,
+		filePath: agent.filePath,
+		depth: childDepth,
+	};
+	const args: string[] = [
+		"--mode",
+		"json",
+		"-p",
+		"--no-session",
+		"--extension",
+		fileURLToPath(import.meta.url),
+		"--subagent-context",
+		JSON.stringify(childContext),
+	];
 	const inheritsDispatchConfig = !agent.model;
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
@@ -349,6 +375,14 @@ async function runSingleAgent(
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 			let buffer = "";
+			let closed = false;
+			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			let abortHandler: (() => void) | undefined;
+			const cleanup = () => {
+				closed = true;
+				if (killTimer) clearTimeout(killTimer);
+				if (signal && abortHandler) signal.removeEventListener("abort", abortHandler);
+			};
 
 			const processLine = (line: string) => {
 				if (!line.trim()) return;
@@ -399,24 +433,28 @@ async function runSingleAgent(
 			});
 
 			proc.on("close", (code) => {
+				cleanup();
 				if (buffer.trim()) processLine(buffer);
 				resolve(code ?? 0);
 			});
 
-			proc.on("error", () => {
+			proc.on("error", (error) => {
+				cleanup();
+				currentResult.stderr += error.message;
 				resolve(1);
 			});
 
 			if (signal) {
-				const killProc = () => {
+				abortHandler = () => {
 					wasAborted = true;
 					proc.kill("SIGTERM");
-					setTimeout(() => {
-						if (!proc.killed) proc.kill("SIGKILL");
+					killTimer = setTimeout(() => {
+						if (!closed) proc.kill("SIGKILL");
 					}, 5000);
+					killTimer.unref();
 				};
-				if (signal.aborted) killProc();
-				else signal.addEventListener("abort", killProc, { once: true });
+				if (signal.aborted) abortHandler();
+				else signal.addEventListener("abort", abortHandler, { once: true });
 			}
 		});
 
@@ -452,8 +490,8 @@ const ChainItem = Type.Object({
 });
 
 const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
-	description: 'Which agent directories to use. Default: "user". Use "both" to include project-local agents.',
-	default: "user",
+	description: 'Which agent directories to use. Default: "both". Use "user" or "project" to restrict discovery.',
+	default: "both",
 });
 
 const SubagentParams = Type.Object({
@@ -469,19 +507,163 @@ const SubagentParams = Type.Object({
 });
 
 export default function (pi: ExtensionAPI) {
+	let activeAgent: AgentConfig | undefined;
+	let agentDepth = 0;
+	let originalState: { model: ExtensionContext["model"]; tools: string[] } | undefined;
+
+	pi.registerFlag("subagent-context", {
+		description: "Internal context for an isolated subagent process",
+		type: "string",
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		activeAgent = undefined;
+		agentDepth = 0;
+		originalState = undefined;
+		ctx.ui.setStatus("subagent-agent", undefined);
+
+		const value = pi.getFlag("subagent-context");
+		if (typeof value !== "string") return;
+		let candidate: unknown;
+		try {
+			candidate = JSON.parse(value);
+		} catch {
+			return;
+		}
+		if (!candidate || typeof candidate !== "object") return;
+		const child = candidate as Partial<ChildAgentContext>;
+		if (
+			typeof child.name !== "string" ||
+			(child.source !== "user" && child.source !== "project") ||
+			typeof child.filePath !== "string" ||
+			typeof child.depth !== "number" ||
+			!Number.isInteger(child.depth) ||
+			child.depth < 1 ||
+			child.depth > MAX_AGENT_DEPTH
+		)
+			return;
+
+		const agent = discoverAgents(ctx.cwd, child.source).agents.find(
+			(item) => item.name === child.name && item.filePath === child.filePath && !item.disableModelInvocation,
+		);
+		if (!agent) return;
+		activeAgent = agent;
+		agentDepth = child.depth;
+		ctx.ui.setStatus("subagent-agent", `agent:${agent.name}`);
+	});
+
+	pi.registerCommand("agent", {
+		description:
+			"Select an agent in this session (/agent <name>, /agent --user <name>, /agent --project <name>, /agent off)",
+		handler: async (args, ctx) => {
+			const input = args.trim();
+			if (input === "off") {
+				if (!activeAgent || !originalState) {
+					ctx.ui.notify("No active agent.", "info");
+					return;
+				}
+				if (originalState.model && !(await pi.setModel(originalState.model))) {
+					ctx.ui.notify("Could not restore the original model; agent remains active.", "error");
+					return;
+				}
+				pi.setActiveTools(originalState.tools);
+				activeAgent = undefined;
+				originalState = undefined;
+				ctx.ui.setStatus("subagent-agent", undefined);
+				ctx.ui.notify("Agent cleared; previous model and tools restored.", "info");
+				return;
+			}
+
+			const project = input === "--project" || input.startsWith("--project ");
+			const user = input === "--user" || input.startsWith("--user ");
+			const scope: AgentScope = project ? "project" : user ? "user" : "both";
+			const prefix = project ? "--project" : user ? "--user" : undefined;
+			const name = prefix ? input.slice(prefix.length).trim() : input;
+			const agents = discoverAgents(ctx.cwd, scope).agents;
+			if (!name) {
+				const available = agents
+					.filter((agent) => agent.userInvocable)
+					.sort((a, b) => a.name.localeCompare(b.name))
+					.map((agent) => `${agent.name} (${agent.source})`);
+				ctx.ui.notify(
+					`Active agent: ${activeAgent?.name ?? "none"}. Available agents: ${available.join(", ") || "none"}.`,
+					"info",
+				);
+				return;
+			}
+			const agent = agents.find((item) => item.name === name);
+			if (!agent || !agent.userInvocable) {
+				ctx.ui.notify(`Agent "${name}" is not available for user invocation (${scope} scope).`, "error");
+				return;
+			}
+			if (agent.source === "project" && !ctx.isProjectTrusted()) {
+				if (!ctx.hasUI) {
+					ctx.ui.notify("Cannot activate a project agent without a trusted project or confirmation UI.", "error");
+					return;
+				}
+				const approved = await ctx.ui.confirm(
+					"Activate project-local agent?",
+					`Agent: ${agent.name}\nSource: ${agent.filePath}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`,
+				);
+				if (!approved) return;
+			}
+
+			const availableTools = new Set(pi.getAllTools().map((tool) => tool.name));
+			const unknownTools = agent.tools?.filter((tool) => !availableTools.has(tool)) ?? [];
+			if (unknownTools.length > 0) {
+				ctx.ui.notify(`Agent "${name}" has unavailable tools: ${unknownTools.join(", ")}.`, "error");
+				return;
+			}
+
+			const initial = originalState ?? { model: ctx.model, tools: pi.getActiveTools() };
+			let desiredModel = initial.model;
+			if (agent.model) {
+				const separator = agent.model.indexOf("/");
+				if (separator >= 0) {
+					desiredModel = ctx.modelRegistry.find(agent.model.slice(0, separator), agent.model.slice(separator + 1));
+				} else {
+					const matches = ctx.modelRegistry.getAvailable().filter((model) => model.id === agent.model);
+					desiredModel = matches.length === 1 ? matches[0] : undefined;
+				}
+			}
+			if (agent.model && !desiredModel) {
+				ctx.ui.notify(`Model "${agent.model}" is unavailable for agent "${name}".`, "error");
+				return;
+			}
+			if (desiredModel && !(await pi.setModel(desiredModel))) {
+				ctx.ui.notify(`Could not activate model for agent "${name}".`, "error");
+				return;
+			}
+			pi.setActiveTools(agent.tools ?? initial.tools);
+			originalState = initial;
+			activeAgent = agent;
+			ctx.ui.setStatus("subagent-agent", `agent:${agent.name}`);
+			ctx.ui.notify(`Agent "${agent.name}" activated in the current session.`, "info");
+		},
+	});
+
+	pi.on("before_agent_start", (event) => {
+		if (activeAgent) {
+			event.systemPromptOptions.sections.active_agent =
+				agentDepth === 0
+					? `Active agent: ${activeAgent.name}\n${activeAgent.systemPrompt}`
+					: `Active agent: ${activeAgent.name}`;
+		}
+	});
+
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
-			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
-			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
+			`Default agent scope is "both" (user agents from ${path.join(getAgentDir(), "agents")} and project agents from ${CONFIG_DIR_NAME}/agents).`,
+			`Set agentScope to "user" or "project" to restrict discovery to one location.`,
 		].join(" "),
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const agentScope: AgentScope = params.agentScope ?? "user";
+			const agentScope: AgentScope = params.agentScope ?? "both";
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
@@ -517,21 +699,68 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			if (
-				(agentScope === "project" || agentScope === "both") &&
-				confirmProjectAgents &&
-				ctx.hasUI &&
-				!ctx.isProjectTrusted()
-			) {
-				const requestedAgentNames = new Set<string>();
-				if (params.chain) for (const step of params.chain) requestedAgentNames.add(step.agent);
-				if (params.tasks) for (const t of params.tasks) requestedAgentNames.add(t.agent);
-				if (params.agent) requestedAgentNames.add(params.agent);
+			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
+			const requestedAgentNames = new Set<string>();
+			if (hasChain) {
+				for (const step of params.chain ?? []) requestedAgentNames.add(step.agent);
+			} else if (hasTasks) {
+				for (const task of params.tasks ?? []) requestedAgentNames.add(task.agent);
+			} else if (params.agent) {
+				requestedAgentNames.add(params.agent);
+			}
 
+			// The tool must enforce permissions even when called indirectly or from a stale tool declaration.
+			const selectedParent = activeAgent;
+			let denial: string | undefined;
+			if (!selectedParent) {
+				denial = "Select an active parent with /agent before invoking subagents.";
+			} else if (!pi.getActiveTools().includes("subagent")) {
+				denial = `Agent "${selectedParent.name}" does not have the subagent tool enabled.`;
+			} else {
+				const parent = discoverAgents(ctx.cwd, selectedParent.source).agents.find(
+					(candidate) => candidate.name === selectedParent.name && candidate.filePath === selectedParent.filePath,
+				);
+				if (!parent) {
+					denial = `Active agent "${selectedParent.name}" is no longer available.`;
+				} else {
+					for (const name of requestedAgentNames) {
+						const child = agents.find((candidate) => candidate.name === name);
+						if (!parent.agents.includes("*") && !parent.agents.includes(name)) {
+							denial = `Agent "${parent.name}" cannot invoke "${name}": not listed in agents.`;
+						} else if (!child) {
+							denial = `Unknown agent: "${name}" (${agentScope} scope).`;
+						} else if (child.disableModelInvocation) {
+							denial = `Agent "${name}" has disable-model-invocation: true.`;
+						}
+						if (denial) break;
+					}
+				}
+			}
+			if (!denial && agentDepth >= MAX_AGENT_DEPTH) {
+				denial = `Maximum subagent depth (${MAX_AGENT_DEPTH}) reached.`;
+			}
+			if (denial) {
+				return {
+					content: [{ type: "text", text: `Subagent invocation denied: ${denial}` }],
+					details: makeDetails(mode)([]),
+					isError: true,
+				};
+			}
+
+			if ((agentScope === "project" || agentScope === "both") && confirmProjectAgents && !ctx.isProjectTrusted()) {
 				const projectAgentsRequested = Array.from(requestedAgentNames)
 					.map((name) => agents.find((a) => a.name === name))
 					.filter((a): a is AgentConfig => a?.source === "project");
 
+				if (projectAgentsRequested.length > 0 && !ctx.hasUI) {
+					return {
+						content: [
+							{ type: "text", text: "Canceled: cannot run project-local agents without confirmation UI." },
+						],
+						details: makeDetails(mode)([]),
+						isError: true,
+					};
+				}
 				if (projectAgentsRequested.length > 0) {
 					const names = projectAgentsRequested.map((a) => a.name).join(", ");
 					const dir = discovery.projectAgentsDir ?? "(unknown)";
@@ -542,7 +771,7 @@ export default function (pi: ExtensionAPI) {
 					if (!ok)
 						return {
 							content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
-							details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
+							details: makeDetails(mode)([]),
 						};
 				}
 			}
@@ -581,6 +810,7 @@ export default function (pi: ExtensionAPI) {
 						signal,
 						chainUpdate,
 						makeDetails("chain"),
+						agentDepth + 1,
 					);
 					results.push(result);
 
@@ -660,6 +890,7 @@ export default function (pi: ExtensionAPI) {
 							}
 						},
 						makeDetails("parallel"),
+						agentDepth + 1,
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -697,6 +928,7 @@ export default function (pi: ExtensionAPI) {
 					signal,
 					onUpdate,
 					makeDetails("single"),
+					agentDepth + 1,
 				);
 				const isError = isFailedResult(result);
 				if (isError) {
@@ -721,7 +953,7 @@ export default function (pi: ExtensionAPI) {
 		},
 
 		renderCall(args, theme, _context) {
-			const scope: AgentScope = args.agentScope ?? "user";
+			const scope: AgentScope = args.agentScope ?? "both";
 			if (args.chain && args.chain.length > 0) {
 				let text =
 					theme.fg("toolTitle", theme.bold("subagent ")) +

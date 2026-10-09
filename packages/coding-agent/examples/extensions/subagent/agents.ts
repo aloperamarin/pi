@@ -13,6 +13,9 @@ export interface AgentConfig {
 	description: string;
 	tools?: string[];
 	model?: string;
+	agents: string[];
+	userInvocable: boolean;
+	disableModelInvocation: boolean;
 	systemPrompt: string;
 	source: "user" | "project";
 	filePath: string;
@@ -36,6 +39,9 @@ type AgentFrontmatter = {
 	description?: unknown;
 	tools?: unknown;
 	model?: unknown;
+	agents?: unknown;
+	"user-invocable"?: unknown;
+	"disable-model-invocation"?: unknown;
 };
 
 /**
@@ -57,6 +63,13 @@ function parseToolList(value: unknown): string[] | undefined {
 		.map((t) => t.trim())
 		.filter(Boolean);
 	return tools.length > 0 ? tools : undefined;
+}
+
+function parseAllowedAgents(value: unknown): string[] {
+	if (!Array.isArray(value) || !value.every((name) => typeof name === "string" && name.trim().length > 0)) {
+		return [];
+	}
+	return [...new Set(value.map((name: string) => name.trim()))];
 }
 
 function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig[] {
@@ -96,6 +109,10 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 			description: frontmatter.description,
 			tools: parseToolList(frontmatter.tools),
 			model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
+			agents: parseAllowedAgents(frontmatter.agents),
+			userInvocable: frontmatter["user-invocable"] === true,
+			disableModelInvocation:
+				frontmatter["disable-model-invocation"] !== undefined && frontmatter["disable-model-invocation"] !== false,
 			systemPrompt: body,
 			source,
 			filePath,
