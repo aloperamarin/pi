@@ -5,14 +5,26 @@
 ### Breaking Changes
 
 - Moved the published theme JSON Schema to `schemas/theme.schema.json` and made theme loading reject unknown top-level properties and unknown properties under `colors` or `export`. Update existing theme `$schema` references to the new path, define reusable custom colors under `vars`, and remove unsupported metadata.
+- The subagent example now requires an active `/agent` parent with an `agents` allowlist before delegating. Add `tools: [subagent]` and `agents: ['*']` (or explicit child names) to a parent agent definition.
+
+### Added
+
+- Added `/agent` to activate a user-invocable Pi agent's instructions, model, and tools in the current session; `/agent off` restores the previous model and tools.
+- Added nested subagent delegation using each child's own `agents` list, with a maximum depth of three subagent processes.
 
 ### Changed
 
+- Changed the subagent example's default discovery scope to include both user and project agents; untrusted project-agent execution still requires confirmation.
+- Changed agents without `user-invocable` to be hidden from `/agent` by default; set `user-invocable: true` to make one directly selectable.
 - Changed the `showHardwareCursor` setting to use only the terminal cursor instead of also drawing Pi's reverse-video cursor
 
 ### Fixed
 
 - Fixed Mistral streams being aborted mid-generation (e.g. during long thinking) after the request timeout; the timeout now applies only to waiting for response headers ([#10609](https://github.com/earendil-works/pi/issues/10609))
+
+### Removed
+
+- Removed support for submitting an agent task on subsequent lines of `/agent <name>`; send the task in a separate user message after activation.
 
 ## [1.1.0] - 2026-10-07
 

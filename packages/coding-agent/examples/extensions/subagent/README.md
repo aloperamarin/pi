@@ -1,177 +1,224 @@
 # Subagent Example
 
-Delegate tasks to specialized subagents with isolated context windows.
+Delegate tasks to specialized agents with isolated context windows.
 
 ## Features
 
-- **Isolated context**: Each subagent runs in a separate `pi` process
-- **Streaming output**: See tool calls and progress as they happen
-- **Parallel streaming**: All parallel tasks stream updates simultaneously
-- **Markdown rendering**: Final output rendered with proper formatting (expanded view)
-- **Usage tracking**: Shows turns, tokens, cost, and context usage per agent
-- **Abort support**: Ctrl+C propagates to kill subagent processes
+- **Active parent agent**: `/agent <name>` applies an agent to the current session without creating a new session or losing history.
+- **Controlled delegation**: a parent can invoke only the children listed in `agents`, or every eligible agent with `agents: ['*']`.
+- **Nested delegation**: each child uses its own `agents` list; the parent permissions are not inherited.
+- **Isolated context**: each subagent runs in a separate `pi` process.
+- **Single, parallel, and chained execution** with streaming output.
+- **Usage tracking**, Markdown rendering, and cancellation support.
+- **Project trust checks** before running project-local agents.
+- **Maximum nesting depth**: three subagent processes.
 
 ## Structure
 
-```
+```text
 subagent/
 ├── README.md            # This file
-├── index.ts             # The extension (entry point)
-├── agents.ts            # Agent discovery logic
+├── index.ts             # The extension entry point
+├── agents.ts            # Agent discovery and frontmatter parsing
 ├── agents/              # Sample agent definitions
+│   ├── orchestrator.md  # User-invocable parent agent
 │   ├── scout.md         # Fast recon, returns compressed context
 │   ├── planner.md       # Creates implementation plans
 │   ├── reviewer.md      # Code review
-│   └── worker.md        # General-purpose (full capabilities)
+│   └── worker.md        # General-purpose implementation agent
 └── prompts/             # Workflow presets (prompt templates)
-    ├── implement.md     # scout -> planner -> worker
-    ├── scout-and-plan.md    # scout -> planner (no implementation)
-    └── implement-and-review.md  # worker -> reviewer -> worker
+    ├── implement.md
+    ├── scout-and-plan.md
+    └── implement-and-review.md
 ```
 
 ## Installation
 
-From the repository root, symlink the files:
+From the repository root, symlink the extension and its agent definitions:
 
 ```bash
-# Symlink the extension (must be in a subdirectory with index.ts)
 mkdir -p ~/.pi/agent/extensions/subagent
-ln -sf "$(pwd)/packages/coding-agent/examples/extensions/subagent/index.ts" ~/.pi/agent/extensions/subagent/index.ts
-ln -sf "$(pwd)/packages/coding-agent/examples/extensions/subagent/agents.ts" ~/.pi/agent/extensions/subagent/agents.ts
+ln -sf "$(pwd)/packages/coding-agent/examples/extensions/subagent/index.ts" \
+  ~/.pi/agent/extensions/subagent/index.ts
+ln -sf "$(pwd)/packages/coding-agent/examples/extensions/subagent/agents.ts" \
+  ~/.pi/agent/extensions/subagent/agents.ts
 
-# Symlink agents
 mkdir -p ~/.pi/agent/agents
 for f in packages/coding-agent/examples/extensions/subagent/agents/*.md; do
   ln -sf "$(pwd)/$f" ~/.pi/agent/agents/$(basename "$f")
 done
 
-# Symlink workflow prompts
 mkdir -p ~/.pi/agent/prompts
 for f in packages/coding-agent/examples/extensions/subagent/prompts/*.md; do
   ln -sf "$(pwd)/$f" ~/.pi/agent/prompts/$(basename "$f")
 done
 ```
 
-## Security Model
+Start a new Pi session after installing the extension.
 
-This tool executes a separate `pi` subprocess with a delegated system prompt and tool/model configuration.
+## Agent locations and trust
 
-**Project-local agents** (`.pi/agents/*.md`) are repo-controlled prompts that can instruct the model to read files, run bash commands, etc.
+Only Pi's current locations are supported:
 
-**Default behavior:** Only loads **user-level agents** from `~/.pi/agent/agents`.
+- `~/.pi/agent/agents/*.md` — user agents.
+- `.pi/agents/*.md` — project agents.
 
-To enable project-local agents, pass `agentScope: "both"` (or `"project"`). Only do this for repositories you trust.
+Subagent delegation searches both locations by default. Set `agentScope: "user"` or `agentScope: "project"` to restrict it to one. Project agents in untrusted projects require confirmation before execution.
 
-When running interactively, the tool prompts for confirmation before running project-local agents in untrusted projects. Trusted projects skip the additional prompt. Set `confirmProjectAgents: false` to disable confirmation.
+This extension does not read `.github/agents`, `.agent.md`, `~/.copilot/agents`, or other Copilot locations.
 
-## Usage
+Project-local agents are repository-controlled prompts. When the project is not trusted, Pi asks for confirmation before activating or running them. Do not disable that confirmation for untrusted repositories.
 
-### Single agent
-```
-Use scout to find all authentication code
-```
+## Activate a parent agent
 
-### Parallel execution
-```
-Run 2 scouts in parallel: one to find models, one to find providers
-```
+`/agent` lists user-invocable agents from both user and project locations. Select one with:
 
-### Chained workflow
-```
-Use a chain: first have scout find the read tool, then have planner suggest improvements
+```text
+/agent orchestrator
 ```
 
-### Workflow prompts
+To filter the list or select explicitly within one location, use:
+
+```text
+/agent --user orchestrator
+/agent --project orchestrator
 ```
-/implement add Redis caching to the session store
-/scout-and-plan refactor auth to support OAuth
-/implement-and-review add input validation to API endpoints
+
+Selecting a project agent still requires project trust or explicit confirmation.
+
+Submit `/agent orchestrator` by itself, then send the task in a separate message:
+
+```text
+/agent orchestrator
 ```
 
-## Tool Modes
+The command only selects the agent. The task must be sent after the activation succeeds.
 
-| Mode | Parameter | Description |
-|------|-----------|-------------|
-| Single | `{ agent, task }` | One agent, one task |
-| Parallel | `{ tasks: [...] }` | Multiple agents run concurrently (max 8, 4 concurrent) |
-| Chain | `{ chain: [...] }` | Sequential with `{previous}` placeholder |
+The command changes the active instructions, model, and tools in the current session. It does not replace the session history. Restore the previous model and tools with:
 
-## Output Display
+```text
+/agent off
+```
 
-**Collapsed view** (default):
-- Status icon (✓/✗/⏳) and agent name
-- Last 5-10 items (tool calls and text)
-- Usage stats: `3 turns ↑input ↓output RcacheRead WcacheWrite $cost ctx:contextTokens model`
+Agents are hidden from `/agent` by default. Set `user-invocable: true` to make one selectable. This only controls direct user selection; an agent with `user-invocable: false` can still be used as a child when its parent allows it.
 
-**Expanded view** (Ctrl+O):
-- Full task text
-- All tool calls with formatted arguments
-- Final output rendered as Markdown
-- Per-task usage (for chain/parallel)
+## Agent definitions
 
-**Parallel mode streaming**:
-- Shows all tasks with live status (⏳ running, ✓ done, ✗ failed)
-- Updates as each task makes progress
-- Shows "2/3 done, 1 running" status
-- Returns each completed task's final output to the parent model, capped at 50 KB per task
-- Returns failure diagnostics from stderr/error messages when a child exits before producing output
-
-**Tool call formatting** (mimics built-in tools):
-- `$ command` for bash
-- `read ~/path:1-10` for read
-- `grep /pattern/ in ~/path` for grep
-- etc.
-
-## Agent Definitions
-
-Agents are markdown files with YAML frontmatter:
+Agent files use YAML frontmatter followed by Markdown instructions:
 
 ```markdown
 ---
-name: my-agent
-description: What this agent does
-tools: read, grep, find, ls
-model: claude-haiku-4-5
+name: orchestrator
+description: Coordinates research and implementation
+user-invocable: true
+tools: [read, subagent]
+agents: [scout, planner, worker]
 ---
 
-System prompt for the agent goes here.
+Coordinate the task by delegating research and implementation to the allowed agents.
 ```
 
-When `model` is omitted, the subagent inherits the dispatching session's active model and thinking level.
+Supported fields in this extension:
 
-**Locations:**
-- `~/.pi/agent/agents/*.md` - User-level (always loaded)
-- `.pi/agents/*.md` - Project-level (only with `agentScope: "project"` or `"both"`)
+| Field | Meaning |
+|---|---|
+| `name` | Agent identifier used by `/agent` and `subagent`. |
+| `description` | Description shown in agent lists and diagnostics. |
+| `tools` | Tools active for this agent. Include `subagent` to delegate. |
+| `model` | Optional model. Use `provider/model` or an unqualified model id when unique. |
+| `agents` | Allowed child names. Missing or `[]` means no children; `['*']` allows every eligible discovered agent. |
+| `user-invocable` | Whether `/agent` can select this agent. Defaults to `false`; set it to `true` to make the agent selectable. |
+| `disable-model-invocation` | Whether another agent may select it as a child. Defaults to `false`. |
 
-Project agents override user agents with the same name when `agentScope: "both"`.
+`agents` is an enforced permission, not only an instruction in the prompt. Every requested child is checked before any process starts. A child with `disable-model-invocation: true` is rejected even when its name is listed or the parent uses `['*']`.
 
-## Sample Agents
+## Parent and child example
 
-| Agent | Purpose | Model | Tools |
-|-------|---------|-------|-------|
-| `scout` | Fast codebase recon | Haiku | read, grep, find, ls, bash |
-| `planner` | Implementation plans | Sonnet | read, grep, find, ls |
-| `reviewer` | Code review | Sonnet | read, grep, find, ls, bash |
-| `worker` | General-purpose | Sonnet | (all default) |
+`orchestrator.md` is a user-invocable parent:
 
-## Workflow Prompts
+```yaml
+---
+name: orchestrator
+description: Coordinates the standard research and implementation workflow
+user-invocable: true
+tools: [read, subagent]
+agents: [scout, planner, worker]
+---
+```
+
+A child can delegate further by declaring `subagent` and its own child list:
+
+```yaml
+---
+name: worker
+description: Implements changes and can request a review
+user-invocable: true
+tools: [read, bash, edit, write, subagent]
+agents: [reviewer]
+---
+```
+
+The worker cannot invoke `scout` unless it adds `scout` to its own list. A child process receives its identity automatically; users do not need to pass internal context flags.
+
+## Delegation modes
+
+After activating a parent, the model can call the `subagent` tool.
+
+### Single
+
+```json
+{"agent":"scout","task":"Find all authentication code"}
+```
+
+### Parallel
+
+```json
+{"tasks":[
+  {"agent":"scout","task":"Inspect the model layer"},
+  {"agent":"scout","task":"Inspect the provider layer"}
+]}
+```
+
+Maximum: 8 tasks, with 4 running concurrently.
+
+### Chain
+
+```json
+{"chain":[
+  {"agent":"scout","task":"Investigate the problem"},
+  {"agent":"planner","task":"Create a plan from this report:\n{previous}"},
+  {"agent":"worker","task":"Implement this plan:\n{previous}"}
+]}
+```
+
+All chain and parallel destinations are authorized before the first child starts. `{previous}` contains the previous child output in a chain.
+
+## Workflow prompts
+
+The included prompts require an active parent with the necessary permissions. For the sample definitions:
+
+```text
+/agent orchestrator
+/implement Add Redis caching to the session store
+```
+
+Available workflows:
 
 | Prompt | Flow |
-|--------|------|
-| `/implement <query>` | scout → planner → worker |
-| `/scout-and-plan <query>` | scout → planner |
-| `/implement-and-review <query>` | worker → reviewer → worker |
+|---|---|
+| `/implement <query>` | `scout → planner → worker` |
+| `/scout-and-plan <query>` | `scout → planner` |
+| `/implement-and-review <query>` | `worker → reviewer → worker` |
 
-## Error Handling
+## Security and cancellation
 
-- **Exit code != 0**: Tool returns error with stderr/output
-- **stopReason "error"**: LLM error propagated with error message
-- **stopReason "aborted"**: User abort (Ctrl+C) kills subprocess, throws error
-- **Chain mode**: Stops at first failing step, reports which step failed
+The extension starts children with a separate context window and passes the selected child identity to the child process. Filesystem state is still shared, so parallel agents must not edit the same files without coordination.
 
-## Limitations
+Project agents retain Pi's trust confirmation. Cancelling the parent sends `SIGTERM` to the active child and escalates to `SIGKILL` after five seconds if it does not exit. Nested delegation stops at depth three.
 
-- Output truncated to last 10 items in collapsed view (expand to see all)
-- Parallel model-visible output is capped at 50 KB per task; full results remain in tool details
-- Agents discovered fresh on each invocation (allows editing mid-session)
-- Parallel mode limited to 8 tasks, 4 concurrent
+## Output and limitations
+
+- Collapsed output shows status, recent tool calls, and usage. Press `Ctrl+O` to expand.
+- Parallel output returned to the parent is capped at 50 KB per task; full details remain in the tool result.
+- Agents are discovered on each `subagent` invocation, so edits to definitions are picked up by later calls.
+- The extension does not implement Copilot handoffs, hooks, MCP server declarations, or Copilot agent file locations.
