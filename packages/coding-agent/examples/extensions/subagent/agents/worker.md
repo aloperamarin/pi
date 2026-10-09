@@ -1,6 +1,9 @@
 ---
 name: worker
 description: General-purpose subagent with full capabilities, isolated context
+user-invocable: true
+tools: [read, bash, edit, write, subagent]
+agents: [reviewer]
 model: claude-sonnet-4-5
 ---
 
