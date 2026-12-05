@@ -18,7 +18,8 @@ cp permission-gate.ts ~/.pi/agent/extensions/
 
 | Extension | Description |
 |-----------|-------------|
-| `permission-gate.ts` | Prompts for confirmation before dangerous bash commands (rm -rf, sudo, etc.) |
+| `permission-gate.ts` | Prompts for confirmation before dangerous bash commands (standalone example) |
+| `modes.ts` | Permission modes (`manual`, `edit`, `auto`) with `Ctrl+Shift+M` and Bash risk warnings; supersedes `permission-gate.ts` when both would cover the same commands |
 | `project-trust.ts` | Demonstrates the `project_trust` event for user/global and CLI extensions |
 | `protected-paths.ts` | Blocks writes to protected paths (.env, .git/, node_modules/) |
 | `confirm-destructive.ts` | Confirms before destructive session actions (clear, switch, fork) |
@@ -137,6 +138,29 @@ cp permission-gate.ts ~/.pi/agent/extensions/
 |-----------|-------------|
 | `with-deps/` | Extension with its own package.json and dependencies (demonstrates jiti module resolution) |
 | `file-trigger.ts` | Watches a trigger file and injects contents into conversation |
+
+## `modes.ts`
+
+`modes.ts` controls autonomous tool execution with three session-only modes. It starts in `manual` and cycles with `Ctrl+Shift+M`:
+
+```text
+manual → edit → auto → manual
+```
+
+The current mode is displayed in the bottom border of the input editor. `/modes` shows the current mode or accepts `auto`, `manual`, or `edit` to set it directly.
+
+| Tool | `auto` | `manual` | `edit` |
+|---|---|---|---|
+| `read`, `grep`, `find`, `ls` | Automatic | Automatic | Automatic |
+| `edit`, `write` | Automatic | Confirmation | Automatic |
+| `bash` without a known risk | Automatic | Confirmation | Confirmation |
+| Risky `bash` | Confirmation | Confirmation | Confirmation |
+
+Risky Bash commands are shown with a yellow or red warning, including the command and its possible consequences. Rejecting a request returns a blocked tool result without throwing or ending the session. In non-interactive modes, approval-required calls fail closed because there is no user interface.
+
+Nested calls made through `codemode` and other extensions pass through the same `tool_call` hook. `powershell` is intentionally not managed by this extension, and commands typed directly by the user with `!` are not intercepted.
+
+Do not load `modes.ts` and `permission-gate.ts` together if you want to avoid duplicate Bash confirmations. `modes.ts` does not persist its mode; every new session starts in `manual`.
 
 ## Writing Extensions
 
