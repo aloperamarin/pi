@@ -45,6 +45,26 @@ describe("AssistantMessageComponent", () => {
 		expect(lines[lines.length - 1].startsWith(OSC133_ZONE_END + OSC133_ZONE_FINAL)).toBe(true);
 	});
 
+	test("renders final Markdown as formatted content instead of source markers", () => {
+		initTheme("dark");
+
+		const component = new AssistantMessageComponent(
+			createAssistantMessage([
+				{
+					type: "text",
+					text: "### Results\n\n```ts\nconst value = 1;\n```\n\n- passed",
+				},
+			]),
+		);
+		const rendered = stripAnsi(component.render(80).join("\n"));
+
+		expect(rendered).toContain("Results");
+		expect(rendered).not.toContain("### Results");
+		expect(rendered).not.toContain("```");
+		expect(rendered).toContain("const value = 1;");
+		expect(rendered).toContain("- passed");
+	});
+
 	test("does not add OSC 133 zone markers when assistant message contains tool calls", () => {
 		initTheme("dark");
 

@@ -65,6 +65,26 @@ describe("Markdown component", () => {
 		});
 	});
 
+	describe("Presentation markers", () => {
+		it("renders heading and code content without source Markdown markers when configured", () => {
+			const markdown = new Markdown(
+				"### Detail\n\n```ts\nconst value = 1;\n```",
+				0,
+				0,
+				defaultMarkdownTheme,
+				undefined,
+				{ showHeadingMarkers: false, showCodeBlockMarkers: false },
+			);
+
+			const plainLines = markdown.render(80).map((line) => stripAnsi(line));
+
+			assert.ok(plainLines.some((line) => line.includes("Detail")));
+			assert.ok(!plainLines.some((line) => line.includes("###")));
+			assert.ok(!plainLines.some((line) => line.includes("```")));
+			assert.ok(plainLines.some((line) => line.includes("const value = 1;")));
+		});
+	});
+
 	describe("Lists", () => {
 		it("should render simple nested list", () => {
 			const markdown = new Markdown(
