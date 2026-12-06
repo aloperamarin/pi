@@ -135,6 +135,7 @@ import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
+import { AgentActivityComponent, getTranscriptComponents } from "./components/agent-activity.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
@@ -504,6 +505,8 @@ export class InteractiveMode {
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
 	private streamingMessage: AssistantMessage | undefined = undefined;
+	private activity: AgentActivityComponent | undefined;
+	private activityStartedAt: number | undefined;
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
@@ -2381,7 +2384,7 @@ export class InteractiveMode {
 
 	private setHiddenThinkingLabel(label?: string): void {
 		this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
-		for (const child of this.chatContainer.children) {
+		for (const child of getTranscriptComponents(this.chatContainer)) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHiddenThinkingLabel(this.hiddenThinkingLabel);
 			}
@@ -3413,6 +3416,7 @@ export class InteractiveMode {
 
 		switch (event.type) {
 			case "agent_start":
+				this.activityStartedAt ??= Date.now();
 				this.pendingTools.clear();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
@@ -3503,6 +3507,7 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				} else if (event.message.role === "user") {
 					this.addMessageToChat(event.message);
+					this.activityStartedAt = Date.now();
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
@@ -3515,7 +3520,7 @@ export class InteractiveMode {
 						this.getMarkdownTransformers(),
 					);
 					this.streamingMessage = event.message;
-					this.chatContainer.addChild(this.streamingComponent);
+					this.getActivity().addAssistant(this.streamingComponent, this.streamingMessage);
 					this.streamingComponent.updateContent(this.streamingMessage, true);
 					this.ui.requestRender();
 				}
@@ -3542,8 +3547,7 @@ export class InteractiveMode {
 									this.ui,
 									this.sessionManager.getCwd(),
 								);
-								component.setExpanded(this.toolOutputExpanded);
-								this.chatContainer.addChild(component);
+								this.getActivity().addTool(component);
 								this.pendingTools.set(content.id, component);
 							} else {
 								const component = this.pendingTools.get(content.id);
@@ -3571,6 +3575,7 @@ export class InteractiveMode {
 						this.streamingMessage.errorMessage = errorMessage;
 					}
 					this.streamingComponent.updateContent(this.streamingMessage, false);
+					this.activity?.updateAssistant(this.streamingComponent, this.streamingMessage);
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
 						if (!errorMessage) {
@@ -3621,8 +3626,7 @@ export class InteractiveMode {
 						this.ui,
 						this.sessionManager.getCwd(),
 					);
-					component.setExpanded(this.toolOutputExpanded);
-					this.chatContainer.addChild(component);
+					this.getActivity().addTool(component);
 					this.pendingTools.set(event.toolCallId, component);
 				}
 				component.markExecutionStarted();
@@ -3656,7 +3660,7 @@ export class InteractiveMode {
 				}
 				this.clearStatusIndicator("working");
 				if (this.streamingComponent) {
-					this.chatContainer.removeChild(this.streamingComponent);
+					this.activity?.removeAssistant(this.streamingComponent);
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
 				}
@@ -3666,6 +3670,9 @@ export class InteractiveMode {
 				break;
 
 			case "agent_settled":
+				// Retries and automatic continuations may follow agent_end without another user prompt.
+				this.finishActivity(event.aborted);
+				this.ui.requestRender();
 				await this.checkShutdownRequested();
 				break;
 
@@ -3854,6 +3861,11 @@ export class InteractiveMode {
 			return;
 		}
 
+		if (this.activity) {
+			this.activity.addEntry(component, this.streamingComponent);
+			return;
+		}
+
 		if (this.streamingComponent) {
 			const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
 			if (streamingIndex >= 0) {
@@ -3865,7 +3877,49 @@ export class InteractiveMode {
 		this.chatContainer.addChild(component);
 	}
 
+	private getActivity(): AgentActivityComponent {
+		if (!this.activity) {
+			this.activity = new AgentActivityComponent(
+				(message) =>
+					new AssistantMessageComponent(
+						message,
+						this.hideThinkingBlock,
+						this.getMarkdownThemeWithSettings(),
+						this.hiddenThinkingLabel,
+						this.outputPad,
+						this.getMarkdownTransformers(),
+					),
+				this.activityStartedAt,
+				this.outputPad,
+				() => {
+					if (this.renderer instanceof TuiAltScreen) {
+						// Opening a long result must not jump straight to its end or retain stale selection coordinates.
+						this.transcriptScrollView?.scrollTo(this.transcriptScrollView.scrollTop, { disableFollow: true });
+						this.renderer.resetTextSelection();
+					}
+				},
+			);
+			this.chatContainer.addChild(this.activity);
+		}
+		return this.activity;
+	}
+
+	private finishActivity(aborted = false): void {
+		if (this.activity && this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
+		this.activity?.finish(aborted);
+		this.activity = undefined;
+		this.activityStartedAt = undefined;
+	}
+
 	private addMessageToChat(message: AgentMessage, options?: { populateHistory?: boolean }): void {
+		if (
+			message.role === "user" ||
+			message.role === "bashExecution" ||
+			message.role === "compactionSummary" ||
+			message.role === "branchSummary"
+		) {
+			this.finishActivity();
+		}
 		switch (message.role) {
 			case "bashExecution": {
 				const component = new BashExecutionComponent(
@@ -3896,7 +3950,8 @@ export class InteractiveMode {
 						this.outputPad,
 					);
 					component.setExpanded(this.toolOutputExpanded);
-					this.chatContainer.addChild(component);
+					if (this.activity) this.activity.addEntry(component);
+					else this.chatContainer.addChild(component);
 				}
 				break;
 			}
@@ -3975,7 +4030,7 @@ export class InteractiveMode {
 					this.outputPad,
 					this.getMarkdownTransformers(),
 				);
-				this.chatContainer.addChild(assistantComponent);
+				this.getActivity().addAssistant(assistantComponent, message);
 				break;
 			}
 			case "toolResult": {
@@ -3992,6 +4047,8 @@ export class InteractiveMode {
 		items: readonly RenderSessionItem[],
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 	): void {
+		this.activity = undefined;
+		this.activityStartedAt = undefined;
 		this.pendingTools.clear();
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
 		// Cache misses are not persisted, unlike successful cache-warming usage.
@@ -4039,8 +4096,8 @@ export class InteractiveMode {
 							this.ui,
 							this.sessionManager.getCwd(),
 						);
-						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
+						this.getActivity().addTool(component);
+						component.setArgsComplete();
 
 						if (message.stopReason === "aborted" || message.stopReason === "error") {
 							let errorMessage: string;
@@ -4079,6 +4136,8 @@ export class InteractiveMode {
 		for (const [toolCallId, component] of renderedPendingTools) {
 			this.pendingTools.set(toolCallId, component);
 		}
+		// A rebuild during compaction can end with unresolved tools or a run about to continue.
+		if (!this.session.isStreaming && this.pendingTools.size === 0) this.finishActivity();
 		this.ui.requestRender();
 	}
 
@@ -4578,7 +4637,7 @@ export class InteractiveMode {
 
 	/** Update rendered assistant messages without rebuilding live tool components. */
 	private updateThinkingBlockVisibility(): void {
-		for (const child of this.chatContainer.children) {
+		for (const child of getTranscriptComponents(this.chatContainer)) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHideThinkingBlock(this.hideThinkingBlock);
 			}
@@ -4963,7 +5022,7 @@ export class InteractiveMode {
 					},
 					onShowImagesChange: (enabled) => {
 						this.settingsManager.setShowImages(enabled);
-						for (const child of this.chatContainer.children) {
+						for (const child of getTranscriptComponents(this.chatContainer)) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setShowImages(enabled);
 							}
@@ -4971,7 +5030,7 @@ export class InteractiveMode {
 					},
 					onImageWidthCellsChange: (width) => {
 						this.settingsManager.setImageWidthCells(width);
-						for (const child of this.chatContainer.children) {
+						for (const child of getTranscriptComponents(this.chatContainer)) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setImageWidthCells(width);
 							}
@@ -5079,7 +5138,7 @@ export class InteractiveMode {
 						this.settingsManager.setOutputPad(padding);
 						this.outputPad = padding;
 						for (const container of [this.chatContainer, this.pendingMessagesContainer]) {
-							for (const child of container.children) {
+							for (const child of getTranscriptComponents(container)) {
 								if ("setOutputPad" in child && typeof child.setOutputPad === "function") {
 									child.setOutputPad(padding);
 								}

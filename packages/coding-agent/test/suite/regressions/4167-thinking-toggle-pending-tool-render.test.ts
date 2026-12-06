@@ -65,7 +65,7 @@ type HandleEvent = (this: RenderSessionContextThis, event: AgentSessionEvent) =>
 
 function createFakeInteractiveModeThis(): RenderSessionContextThis {
 	const chatContainer = new Container();
-	return {
+	const context: RenderSessionContextThis = {
 		pendingTools: new Map<string, ToolExecutionComponent>(),
 		chatContainer,
 		footer: { invalidate: vi.fn() },
@@ -89,6 +89,8 @@ function createFakeInteractiveModeThis(): RenderSessionContextThis {
 			chatContainer.addChild(new Text(message.role, 0, 0));
 		},
 	};
+	Object.setPrototypeOf(context, InteractiveMode.prototype);
+	return context;
 }
 
 function createAssistantToolCallMessage(): AssistantMessage {
@@ -181,6 +183,12 @@ describe("InteractiveMode.renderSessionEntries", () => {
 		);
 
 		expect(fakeThis.pendingTools.size).toBe(0);
+		expect(renderChat(fakeThis.chatContainer)).not.toContain("HISTORICAL_RESULT");
+		const group = fakeThis.chatContainer.children.find((child) => "setExpanded" in child);
+		if (!group || !("setExpanded" in group) || typeof group.setExpanded !== "function") {
+			throw new Error("Missing historical activity group");
+		}
+		group.setExpanded(true);
 		expect(renderChat(fakeThis.chatContainer)).toContain("HISTORICAL_RESULT");
 	});
 });

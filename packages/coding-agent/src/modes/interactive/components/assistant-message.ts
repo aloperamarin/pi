@@ -20,6 +20,7 @@ export class AssistantMessageComponent extends Container {
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private lastMessage?: AssistantMessage;
 	private hasToolCalls = false;
+	private semanticZones = true;
 	private isStreaming = false;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 
@@ -77,9 +78,13 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
+	setSemanticZones(enabled: boolean): void {
+		this.semanticZones = enabled;
+	}
+
 	override render(width: number): string[] {
 		const lines = super.render(width);
-		if (this.hasToolCalls || lines.length === 0) {
+		if (!this.semanticZones || this.hasToolCalls || lines.length === 0) {
 			return lines;
 		}
 

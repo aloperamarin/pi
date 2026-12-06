@@ -199,6 +199,15 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	getSummary(): string {
+		const failure = this.hasError() ? `${theme.fg("error", "[failed]")} ` : "";
+		return failure + formatToolCallWithArgs(this.toolName, this.args, theme, false);
+	}
+
+	hasError(): boolean {
+		return this.result?.isError === true;
+	}
+
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
 		this.updateDisplay();

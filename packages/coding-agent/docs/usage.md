@@ -20,7 +20,11 @@ To include files or images:
 
 ## Follow Pi's work
 
-Pi shows each tool call and result while it works. Press `Ctrl+O` to expand or collapse tool output. Press `Ctrl+T` to show or hide thinking blocks.
+Pi shows tool calls, results, thinking, and intermediate messages while it works. When an intervention finishes, that activity collapses into a one-line summary, leaving your prompt and the final response visible. Failed tools are counted in the summary; errors and interruptions remain visible.
+
+In fullscreen mode, click the summary to open the activity, then click a tool's disclosure header to show or hide its details. Each tool opens independently. Dragging still selects text. In regular mode, the terminal owns mouse input; use `Ctrl+O` to expand or collapse all activity groups and tool output. The same shortcut works in fullscreen mode. Press `Ctrl+T` to show or hide thinking blocks inside expanded groups.
+
+Resumed sessions use the same collapsed view. Expansion only changes the display, not saved messages or model context. Live summaries include elapsed time; restored history omits it because intervention timings are not saved.
 
 The startup header lists the instructions and resources Pi loaded. The editor border indicates the current thinking level. The footer updates as the model uses context and reports usage.
 
