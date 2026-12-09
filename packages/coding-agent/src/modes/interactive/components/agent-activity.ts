@@ -81,7 +81,7 @@ export class AgentActivityComponent implements Component {
 	private activity = new Container();
 	private assistants = new Map<AssistantMessageComponent, AssistantMessage>();
 	private tools: ActivityToolComponent[] = [];
-	private createAssistant: (message: AssistantMessage) => AssistantMessageComponent;
+	private createAssistant: (message: AssistantMessage, source: AssistantMessageComponent) => AssistantMessageComponent;
 	private answer: AssistantMessageComponent | undefined;
 	private startedAt: number | undefined;
 	private durationMs: number | undefined;
@@ -92,7 +92,7 @@ export class AgentActivityComponent implements Component {
 	private onDisclosureToggle: (() => void) | undefined;
 
 	constructor(
-		createAssistant: (message: AssistantMessage) => AssistantMessageComponent,
+		createAssistant: (message: AssistantMessage, source: AssistantMessageComponent) => AssistantMessageComponent,
 		startedAt?: number,
 		outputPad = 1,
 		onDisclosureToggle?: () => void,
@@ -163,11 +163,11 @@ export class AgentActivityComponent implements Component {
 				}
 				const response = message.content.filter((part) => part.type !== "thinking");
 				if (response.some((part) => part.type === "text" && part.text.trim()) || failed) {
-					this.answer = this.createAssistant({ ...message, content: response });
+					this.answer = this.createAssistant({ ...message, content: response }, component);
 				}
 			} else if (failed) {
 				// A failed tool-call message may have no prose, but its interruption must stay visible.
-				this.answer = this.createAssistant({ ...message, content: [] });
+				this.answer = this.createAssistant({ ...message, content: [] }, component);
 			}
 		}
 		for (const [component, message] of this.assistants) {

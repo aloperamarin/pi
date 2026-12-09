@@ -1,12 +1,17 @@
 //! pi-env: a small daemon that gives a Pi Durable host an execution environment on this machine over stdin/stdout
-//! (docs/protocol.md). Started as `pi-env serve --token <hex>`, usually through `ssh`.
+//! (docs/protocol.md). Started as `pi-env serve --token <hex>`, usually through `ssh`; `pi-env agent` serves the same
+//! sessions through a Radius relay instead (docs/agent.md).
 
+mod agent;
 mod decode;
 mod errors;
 mod exec;
 mod frame;
 mod fs;
+mod list;
 mod output;
+mod process;
+mod pty;
 mod scan;
 mod sys;
 mod watch;
@@ -28,6 +33,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PROTOCOL: u64 = 1;
+/// Operations added after protocol 1's first release; clients check `hello.features` before using them.
+const FEATURES: &[&str] = &["listFiles", "process", "fsyncdir"];
 /// The npm package version this daemon ships with (build.rs).
 const VERSION: &str = env!("PI_ENV_VERSION");
 const PING_INTERVAL: Duration = Duration::from_secs(5);
@@ -69,11 +76,15 @@ type Job = Box<dyn FnOnce() + Send>;
 
 struct Server {
     output: Arc<Output>,
+    /// The agent's port forwards: only sessions of `pi-env agent` have the `forwards` operations.
+    forwards: Option<Arc<agent::Forwards>>,
     tmpdir: String,
     handles: Mutex<HashMap<u64, Handle>>,
     next_handle: AtomicU64,
     controls: Mutex<HashMap<u32, Arc<Control>>>,
     groups: exec::Groups,
+    terminals: pty::Terminals,
+    processes: process::Processes,
 }
 
 fn now_ms() -> u64 {
@@ -151,6 +162,10 @@ impl Server {
                 "cwd": sys::cwd(),
                 "driveCwds": sys::drive_cwds(),
                 "pid": std::process::id(),
+                "features": match self.forwards {
+                    Some(_) => [FEATURES, &["forwards"]].concat(),
+                    None => FEATURES.to_vec(),
+                },
             }))),
             "lstat" => plain(fs::lstat(field(json, "path")?)),
             "realpath" => plain(fs::realpath(field(json, "path")?)),
@@ -176,6 +191,7 @@ impl Server {
             }
             "truncate" => plain(fs::truncate(field(json, "path")?, number(json, "size")?)),
             "fsync" => plain(fs::fsync(field(json, "path")?)),
+            "fsyncdir" => plain(fs::fsync_dir(field(json, "path")?)),
             "rename" => plain(fs::rename(field(json, "path")?, field(json, "to")?)),
             "mkdir" => plain(fs::mkdir(field(json, "path")?, flag(json, "recursive"))),
             "rm" => plain(fs::rm(
@@ -237,6 +253,7 @@ impl Server {
                 plain(Ok(json!({ "handle": handle })))
             }
             "readdir" => plain(self.read_dir(json)),
+            "listFiles" => list::run(json, &|| control.aborted.load(Ordering::SeqCst)),
             "close" => {
                 self.handles
                     .lock()
@@ -253,6 +270,25 @@ impl Server {
                 &self.groups,
             )),
             "watch" => plain(watch::run(id, json, &self.output, control)),
+            "pty" => plain(pty::run(
+                id,
+                pty::PtyRequest::from_json(json)?,
+                &self.output,
+                control,
+                &self.groups,
+                &self.terminals,
+            )),
+            "process" => plain(process::run(
+                id,
+                process::ProcessRequest::from_json(json)?,
+                &self.output,
+                control,
+                &self.groups,
+                &self.processes,
+            )),
+            "forwards" | "forwardSet" | "forwardRemove" if self.forwards.is_some() => {
+                plain(self.forwards.as_ref().unwrap().handle(op, json))
+            }
             _ => Err(Failure::new("EINVAL", format!("unknown operation {op}"))),
         }
     }
@@ -305,7 +341,7 @@ fn scan_lines(file: &File, path: &str, json: &Value, control: &Control) -> Resul
 }
 
 fn kill_all(groups: &exec::Groups) {
-    for pid in groups.lock().unwrap().iter() {
+    for pid in groups.lock().unwrap().keys() {
         exec::kill_group(*pid);
     }
 }
@@ -345,7 +381,10 @@ fn start_workers() -> Sender<Job> {
 }
 
 fn respond(server: &Server, id: u32, request: Frame, control: Arc<Control>) {
-    let is_exec = request.json["op"].as_str() == Some("exec");
+    let is_exec = matches!(
+        request.json["op"].as_str(),
+        Some("exec" | "pty" | "process")
+    );
     let reply = match server.dispatch(id, &request.json, request.payload, &control) {
         Ok((json, payload)) => Frame::with_payload(RESULT, id, json, payload),
         Err(failure) => Frame::new(ERROR, id, failure.to_json()),
@@ -390,13 +429,47 @@ fn serve_frames(server: &Arc<Server>, input: &mut impl Read) -> io::Result<()> {
     let jobs = start_workers();
     while let Some(request) = frame::read_frame(input)? {
         match request.kind {
+            REQUEST
+                if matches!(
+                    request.json["op"].as_str(),
+                    Some(
+                        "ptyWrite"
+                            | "ptyResize"
+                            | "ptyForeground"
+                            | "processWrite"
+                            | "processCloseStdin"
+                    )
+                ) =>
+            {
+                // Answered here, in arrival order: through the worker pool, two writes could swap.
+                let reply = match request.json["op"].as_str() {
+                    Some("ptyWrite") => {
+                        pty::write(&server.terminals, &request.json, request.payload)
+                    }
+                    Some("ptyResize") => pty::resize(&server.terminals, &request.json),
+                    Some("processWrite") => {
+                        process::write(&server.processes, &request.json, request.payload)
+                    }
+                    Some("processCloseStdin") => {
+                        process::close_stdin(&server.processes, &request.json)
+                    }
+                    _ => pty::foreground(&server.terminals, &request.json),
+                };
+                server.output.control(match reply {
+                    Ok(json) => Frame::new(RESULT, request.id, json),
+                    Err(failure) => Frame::new(ERROR, request.id, failure.to_json()),
+                });
+            }
             REQUEST => {
                 let id = request.id;
                 // Registered before the request runs, so a cancel right behind it is not lost.
                 let control = Arc::new(Control::default());
                 server.controls.lock().unwrap().insert(id, control.clone());
                 // Commands and watchers last; they get their own threads (watchers recurse through trees).
-                if matches!(request.json["op"].as_str(), Some("exec" | "watch")) {
+                if matches!(
+                    request.json["op"].as_str(),
+                    Some("exec" | "watch" | "pty" | "process")
+                ) {
                     let worker = server.clone();
                     let spawned = thread::Builder::new()
                         .stack_size(16 * 1024 * 1024)
@@ -436,39 +509,85 @@ fn serve_frames(server: &Arc<Server>, input: &mut impl Read) -> io::Result<()> {
 }
 
 fn serve(token: &str) -> io::Result<()> {
+    let groups: exec::Groups = Arc::new(Mutex::new(Default::default()));
+    {
+        // A client that stops the daemon (Node's `child.kill()`), or a hangup, leaves nothing running either.
+        let groups = groups.clone();
+        sys::on_exit_signal(move |signal| {
+            kill_all(&groups);
+            std::process::exit(128 + signal);
+        });
+    }
     {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "PI-ENV {token}")?;
         stdout.flush()?;
     }
+    let silent = {
+        let groups = groups.clone();
+        // A client that went silent (a phone that lost its network) leaves nothing running.
+        move || {
+            kill_all(&groups);
+            std::process::exit(0);
+        }
+    };
+    run_session(
+        io::stdin().lock(),
+        || BufWriter::with_capacity(1 << 20, io::stdout().lock()),
+        Session {
+            groups,
+            forwards: None,
+        },
+        silent,
+    )
+}
+
+/// What a session of `run_session` shares with its caller: the commands it started, and the agent's forwards.
+struct Session {
+    groups: exec::Groups,
+    forwards: Option<Arc<agent::Forwards>>,
+}
+
+/// Serve one client's frames from `input`, writing replies to the writer `writer` makes (on the writer's own thread),
+/// until input ends; then kill everything the session started. `silent` runs once when no byte arrived for 30 seconds.
+fn run_session<W: Write>(
+    input: impl Read,
+    writer: impl FnOnce() -> W + Send + 'static,
+    session: Session,
+    silent: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
     let output = Arc::new(Output::default());
     let writer = {
         let output = output.clone();
-        thread::spawn(move || {
-            output.run(&mut BufWriter::with_capacity(1 << 20, io::stdout().lock()))
-        })
+        thread::spawn(move || output.run(&mut writer()))
     };
     let server = Arc::new(Server {
         output: output.clone(),
+        forwards: session.forwards,
         tmpdir: sys::tmpdir(),
         handles: Mutex::new(HashMap::new()),
         next_handle: AtomicU64::new(1),
         controls: Mutex::new(HashMap::new()),
-        groups: Arc::new(Mutex::new(Default::default())),
+        groups: session.groups,
+        terminals: Arc::new(Mutex::new(HashMap::new())),
+        processes: Arc::new(Mutex::new(HashMap::new())),
     });
     let last_seen = Arc::new(AtomicU64::new(now_ms()));
+    let ended = Arc::new(AtomicBool::new(false));
     {
         let output = output.clone();
         let last_seen = last_seen.clone();
-        let groups = server.groups.clone();
+        let ended = ended.clone();
         thread::spawn(move || {
             loop {
                 thread::sleep(PING_INTERVAL);
+                if ended.load(Ordering::SeqCst) {
+                    return;
+                }
                 output.control(Frame::new(PING, 0, json!({})));
-                // A client that went silent (a phone that lost its network) leaves nothing running.
                 if now_ms().saturating_sub(last_seen.load(Ordering::Relaxed)) > SILENCE_LIMIT_MS {
-                    kill_all(&groups);
-                    std::process::exit(0);
+                    silent();
+                    return;
                 }
             }
         });
@@ -476,11 +595,12 @@ fn serve(token: &str) -> io::Result<()> {
     let mut input = BufReader::with_capacity(
         1 << 20,
         Seen {
-            inner: io::stdin().lock(),
+            inner: input,
             last_seen,
         },
     );
     let result = serve_frames(&server, &mut input);
+    ended.store(true, Ordering::SeqCst);
     // However input ended, the client is gone: stop everything it started.
     kill_all(&server.groups);
     output.close();
@@ -508,8 +628,14 @@ fn main() {
             std::process::exit(0);
         }
         Some("--version") => println!("pi-env {VERSION}"),
+        Some(command @ ("agent" | "install" | "enroll" | "status" | "uninstall")) => {
+            std::process::exit(agent::main(command, &args[2..]));
+        }
         _ => {
             eprintln!("usage: pi-env serve --token <hex>");
+            eprintln!(
+                "       pi-env agent|install|enroll|status|uninstall [options] (docs/agent.md)"
+            );
             std::process::exit(2);
         }
     }

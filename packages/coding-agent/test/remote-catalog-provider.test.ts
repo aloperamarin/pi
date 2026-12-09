@@ -1,6 +1,8 @@
 import {
 	createModels,
 	createProvider,
+	type ImageModel,
+	InMemoryCredentialStore,
 	InMemoryModelsStore,
 	type Model,
 	type ModelsPublication,
@@ -9,7 +11,12 @@ import {
 } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VERSION } from "../src/config.ts";
-import { REMOTE_CATALOG_MODEL_TYPES, withRemoteCatalog } from "../src/core/remote-catalog-provider.ts";
+import {
+	type PersonalizeCatalog,
+	REMOTE_CATALOG_MODEL_TYPES,
+	withPersonalizedCatalog,
+	withRemoteCatalog,
+} from "../src/core/remote-catalog-provider.ts";
 
 const neverAbortedSignal = new AbortController().signal;
 
@@ -28,24 +35,24 @@ function model(id: string): Model<"openai-completions"> {
 	};
 }
 
-function testProvider(localGeneratedAt?: number) {
-	return withRemoteCatalog(
-		createProvider({
-			id: "test-provider",
-			auth: { apiKey: { name: "Test", resolve: async () => ({ auth: {} }) } },
-			models: [model("static")],
-			api: {
-				stream: () => {
-					throw new Error("not used");
-				},
-				streamSimple: () => {
-					throw new Error("not used");
-				},
+function builtinProvider(): Provider {
+	return createProvider({
+		id: "test-provider",
+		auth: { apiKey: { name: "Test", resolve: async () => ({ auth: {} }) } },
+		models: [model("static")],
+		api: {
+			stream: () => {
+				throw new Error("not used");
 			},
-		}),
-		"https://pi.dev",
-		localGeneratedAt,
-	);
+			streamSimple: () => {
+				throw new Error("not used");
+			},
+		},
+	});
+}
+
+function testProvider(localGeneratedAt?: number) {
+	return withRemoteCatalog(builtinProvider(), "https://pi.dev", localGeneratedAt);
 }
 
 async function refreshProvider(
@@ -107,7 +114,7 @@ describe("remote catalog provider", () => {
 							type: "image",
 							id: "flux",
 							name: "FLUX",
-							api: "openrouter-images",
+							api: "openrouter-chat-images",
 							provider: "test-provider",
 							baseUrl: "https://example.test/v1",
 							input: ["text"],
@@ -279,6 +286,45 @@ describe("remote catalog provider", () => {
 		expect((await store.read(provider.id))?.models.map((entry) => entry.id)).toEqual(["newer"]);
 	});
 
+	it("fetches the pi.dev catalog without refreshing a stale OAuth login", async () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+			async () =>
+				new Response(JSON.stringify({ dynamic: model("dynamic") }), {
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		const oauthRefresh = vi.fn(async (): Promise<never> => {
+			throw new Error("invalid_grant");
+		});
+		const provider = withRemoteCatalog({
+			...builtinProvider(),
+			auth: {
+				oauth: {
+					name: "Test OAuth",
+					login: async () => {
+						throw new Error("not used");
+					},
+					refresh: oauthRefresh,
+					toAuth: async (credential) => ({ apiKey: credential.access }),
+				},
+			},
+		});
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify(provider.id, async () => ({
+			type: "oauth",
+			access: "expired",
+			refresh: "revoked",
+			expires: 0,
+		}));
+		const models = createModels({ credentials, modelsStore: new InMemoryModelsStore() });
+		models.setProvider(provider);
+
+		expect((await models.refresh({ force: true })).errors.size).toBe(0);
+		expect(oauthRefresh).not.toHaveBeenCalled();
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static", "dynamic"]);
+	});
+
 	it("treats unimplemented pi.dev catalog routes as an unavailable overlay", async () => {
 		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("not implemented", { status: 501 }));
 		const provider = testProvider();
@@ -287,5 +333,99 @@ describe("remote catalog provider", () => {
 		await expect(refreshProvider(provider, store)).resolves.toBeUndefined();
 		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static"]);
 		expect(await store.read(provider.id)).toMatchObject({ models: [], checkedAt: expect.any(Number) });
+	});
+});
+
+describe("personalized catalog provider", () => {
+	const imageModel: ImageModel<"openrouter-chat-images"> = {
+		type: "image",
+		id: "image",
+		name: "image",
+		api: "openrouter-chat-images",
+		provider: "test-provider",
+		baseUrl: "https://example.test/v1",
+		input: ["text"],
+		output: ["image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+
+	it("keeps the saved list and saves nothing when personalization fails", async () => {
+		// Saving the catalog without personalization would replace the key's list with every model.
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("not found", { status: 404 }));
+		const store = new InMemoryModelsStore();
+		const saved = { models: [model("allowed")], checkedAt: 1 };
+		await store.write("test-provider", saved);
+		const personalize: PersonalizeCatalog = async () => {
+			throw new Error("user models request failed");
+		};
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+
+		await expect(refreshProvider(provider, store)).rejects.toThrow("user models request failed");
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["allowed"]);
+		expect(await store.read(provider.id)).toEqual(saved);
+	});
+
+	it("restores a saved list as is, and falls back to the built-in models only when it is empty", async () => {
+		const personalize: PersonalizeCatalog = async () => {
+			throw new Error("not used offline");
+		};
+		const store = new InMemoryModelsStore();
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+
+		// pi versions before per-key lists stored the plain pi.dev catalog here, and saved an empty list
+		// after a missing pi.dev catalog or a failed first request. Only such an entry can be empty.
+		await store.write(provider.id, { models: [], checkedAt: 1 });
+		await refreshProvider(provider, store, { allowNetwork: false });
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static"]);
+
+		// A key that may use no chat models keeps its image models and shows no chat models.
+		await store.write(provider.id, { models: [imageModel], checkedAt: 1 });
+		await refreshProvider(provider, store, { allowNetwork: false });
+		expect(provider.getModels()).toEqual([]);
+		expect(provider.getAllModels?.().map((entry) => entry.id)).toEqual(["image"]);
+	});
+
+	it("restores image models saved by pi 1.7.0 with the chat completions image API", async () => {
+		// pi 1.7.0 saved chat completions image models as openrouter-images, which now means POST /images.
+		const personalize: PersonalizeCatalog = async () => {
+			throw new Error("not used offline");
+		};
+		const store = new InMemoryModelsStore();
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+		const oldImageModel = { ...imageModel, api: "openrouter-images" };
+
+		await store.write(provider.id, { models: [model("allowed"), oldImageModel], checkedAt: 1 });
+		await refreshProvider(provider, store, { allowNetwork: false });
+		expect(provider.getAllModels?.()).toEqual([model("allowed"), imageModel]);
+	});
+
+	it("restores a list saved after the rename unchanged, keeping openrouter-images for POST /images", async () => {
+		const personalize: PersonalizeCatalog = async () => {
+			throw new Error("not used offline");
+		};
+		const store = new InMemoryModelsStore();
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+		const imagesEndpointModel = { ...imageModel, id: "images-endpoint", api: "openrouter-images" };
+
+		await store.write(provider.id, { models: [imageModel, imagesEndpointModel], checkedAt: 1 });
+		await refreshProvider(provider, store, { allowNetwork: false });
+		expect(provider.getAllModels?.()).toEqual([imageModel, imagesEndpointModel]);
+	});
+
+	it("migrates a pre-rename remote catalog so it does not overwrite chat image models with openrouter-images", async () => {
+		const oldImageModel = { ...imageModel, api: "openrouter-images" };
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(JSON.stringify([model("remote"), oldImageModel]), {
+				status: 200,
+				headers: { "last-modified": "Tue, 01 Dec 2026 12:00:00 GMT" },
+			}),
+		);
+		const personalize: PersonalizeCatalog = async (catalog) => catalog;
+		const store = new InMemoryModelsStore();
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+
+		await refreshProvider(provider, store, { allowNetwork: true });
+		expect(provider.getAllModels?.()).toEqual([model("static"), model("remote"), imageModel]);
+		expect((await store.read(provider.id))?.models).toEqual([model("static"), model("remote"), imageModel]);
 	});
 });

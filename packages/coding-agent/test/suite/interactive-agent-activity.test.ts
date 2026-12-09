@@ -4,6 +4,7 @@ import { Container, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
+import type { MarkdownTransformer } from "../../src/core/extensions/types.ts";
 import type { AgentActivityComponent } from "../../src/modes/interactive/components/agent-activity.ts";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
@@ -27,6 +28,7 @@ function createMode(harness: Harness): ActivityTestMode {
 		chatContainer: new Container(),
 		loadedResourcesContainer: new Container(),
 		pendingMessagesContainer: new Container(),
+		pendingBashComponents: [],
 		pendingTools: new Map(),
 		compactionQueuedMessages: [],
 		entriesRenderedByBoundaryCompaction: new Set(),
@@ -81,7 +83,7 @@ describe("Interactive agent activity", () => {
 			initialActiveToolNames: ["echo"],
 			extensionFactories,
 			settings: {
-				showCacheMissNotices: false,
+				notices: { cacheMisses: false },
 				terminal: { showTerminalProgress: false },
 				retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 },
 			},
@@ -139,6 +141,32 @@ describe("Interactive agent activity", () => {
 		expect(output(mode)).toContain("FINAL_THOUGHT");
 		expect(output(mode)).toContain("INTERMEDIATE_TEXT");
 		expect(JSON.stringify(harness.session.messages)).toBe(messages);
+	});
+
+	test("preserves saved message metadata when separating the final answer from activity", async () => {
+		const { harness, mode } = await setup();
+		harness.setResponses([
+			fauxAssistantMessage([
+				{ type: "thinking", thinking: "REASONING" },
+				{ type: "text", text: "FINAL_ANSWER" },
+			]),
+		]);
+		await harness.session.prompt("PROMPT");
+		const entry = harness.sessionManager
+			.getEntries()
+			.find((item) => item.type === "message" && item.message.role === "assistant");
+		if (!entry) throw new Error("Missing assistant entry");
+		const transform: MarkdownTransformer = (markdown, context) => {
+			expect(context.messageId).toBe(entry.id);
+			expect(context.timestamp).toBe(entry.timestamp);
+			return markdown;
+		};
+		Object.assign(mode, { getMarkdownTransformers: () => [transform] });
+		mode.chatContainer.clear();
+		mode.renderInitialMessages();
+		expect(output(mode)).toContain("FINAL_ANSWER");
+		mode.setToolsExpanded(true);
+		expect(output(mode)).toContain("REASONING");
 	});
 
 	test("keeps steering prompts outside activity and does not hide an intermediate plain response", async () => {

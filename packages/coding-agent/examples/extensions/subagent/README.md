@@ -8,8 +8,9 @@ Delegate tasks to specialized agents with isolated context windows.
 - **Controlled delegation**: a parent can invoke only the children listed in `agents`, or every eligible agent with `agents: ['*']`.
 - **Nested delegation**: each child uses its own `agents` list; the parent permissions are not inherited.
 - **Isolated context**: each subagent runs in a separate `pi` process.
-- **Single, parallel, and chained execution** with streaming output.
-- **Usage tracking**, Markdown rendering, and cancellation support.
+- **Single, parallel, and chained execution** with streaming output from all active tasks.
+- **Usage tracking**: turns, tokens, cost, and context usage inside each subagent result.
+- **Markdown rendering** in expanded results, and cancellation support.
 - **Project trust checks** before running project-local agents.
 - **Maximum nesting depth**: three subagent processes.
 
@@ -67,6 +68,8 @@ Subagent delegation searches both locations by default. Set `agentScope: "user"`
 
 This extension does not read `.github/agents`, `.agent.md`, `~/.copilot/agents`, or other Copilot locations.
 
+The tool prompts for confirmation before running project-local agents unless the session trust context reports trusted and the agents come from that session project's `.pi/agents` directory. Agents loaded from another task `cwd` still require confirmation. Without a confirmation UI, untrusted agents are rejected. Set `confirmProjectAgents: false` to disable confirmation.
+
 Project-local agents are repository-controlled prompts. When the project is not trusted, Pi asks for confirmation before activating or running them. Do not disable that confirmation for untrusted repositories.
 
 ## Activate a parent agent
@@ -102,7 +105,33 @@ The command changes the active instructions, model, and tools in the current ses
 
 Agents are hidden from `/agent` by default. Set `user-invocable: true` to make one selectable. This only controls direct user selection; an agent with `user-invocable: false` can still be used as a child when its parent allows it.
 
-## Agent definitions
+## Output Display
+
+**Collapsed view** (default):
+- Status icon (✓/✗/⏳) and agent name
+- Last 5-10 items (tool calls and text)
+- Usage stats: `3 turns ↑input ↓output RcacheRead WcacheWrite $cost ctx:contextTokens model`
+
+**Expanded view** (Ctrl+O):
+- Full task text
+- All tool calls with formatted arguments
+- Final output rendered as Markdown
+- Per-task usage (for chain/parallel)
+
+**Parallel mode streaming**:
+- Shows all tasks with live status (⏳ running, ✓ done, ✗ failed)
+- Updates as each task makes progress
+- Distinguishes pending, running, completed, failed, and aborted tasks
+- Returns each completed task summary to the parent model with its own 50 KB limit
+- Returns failure diagnostics from stderr/error messages when a child exits before producing output
+
+**Tool call formatting** (mimics built-in tools):
+- `$ command` for bash
+- `read ~/path:1-10` for read
+- `grep /pattern/ in ~/path` for grep
+- etc.
+
+## Agent Definitions
 
 Agent files use YAML frontmatter followed by Markdown instructions:
 
@@ -214,11 +243,21 @@ Available workflows:
 
 The extension starts children with a separate context window and passes the selected child identity to the child process. Filesystem state is still shared, so parallel agents must not edit the same files without coordination.
 
+- **Exit code != 0 or signal termination**: Tool returns an error with preserved stderr/output
+- **Spawn errors**: Tool returns the spawn diagnostic
+- **stopReason "error"**: LLM error is propagated with its error message
+- **Abort**: Ctrl+C sends SIGTERM, escalates to SIGKILL after five seconds if needed, and preserves partial details/usage
+- **Chain mode**: Stops at the first failing step and reports which step failed
+
 Project agents retain Pi's trust confirmation. Cancelling the parent sends `SIGTERM` to the active child and escalates to `SIGKILL` after five seconds if it does not exit. Nested delegation stops at depth three.
 
 ## Output and limitations
 
 - Collapsed output shows status, recent tool calls, and usage. Press `Ctrl+O` to expand.
-- Parallel output returned to the parent is capped at 50 KB per task; full details remain in the tool result.
-- Agents are discovered on each `subagent` invocation, so edits to definitions are picked up by later calls.
 - The extension does not implement Copilot handoffs, hooks, MCP server declarations, or Copilot agent file locations.
+- Output truncated to last 10 items in collapsed view (expand to see all)
+- Single and chain output is capped at 50 KB/2,000 lines; full results remain in tool details
+- Parallel output keeps a separate 50 KB budget per task, allowing up to roughly 400 KB across eight tasks
+- Child usage is displayed in tool details but is not added to the calling session's usage totals
+- Agents are snapshotted from each task's effective cwd when the tool invocation starts; relative task cwd values resolve from the session cwd
+- Parallel mode limited to 8 tasks, 4 concurrent

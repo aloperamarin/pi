@@ -13,7 +13,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("node:child_process", () => ({ spawn: mocks.spawn }));
-vi.mock("@earendil-works/pi-coding-agent", () => ({
+vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
 	CONFIG_DIR_NAME: ".pi",
 	getAgentDir: () => mocks.userDir,
 	getMarkdownTheme: () => ({}),
@@ -159,6 +160,8 @@ describe("nested subagents", () => {
 			const proc = Object.assign(new EventEmitter(), {
 				stdout: new EventEmitter(),
 				stderr: new EventEmitter(),
+				exitCode: null,
+				signalCode: null,
 				kill,
 			});
 			kill.mockImplementation(() => {

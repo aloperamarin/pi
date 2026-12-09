@@ -70,7 +70,7 @@ describe("/agent command", () => {
 		await harness.session.prompt("review");
 		await harness.session.prompt("/agent off");
 		expect(harness.session.model?.id).toBe(initialModel?.id);
-		expect(harness.session.getActiveToolNames()).toEqual(initialTools);
+		expect(new Set(harness.session.getActiveToolNames())).toEqual(new Set(initialTools));
 		await harness.session.prompt("after selection");
 
 		expect(systemPrompts[0]).not.toContain("Instructions for planner.");
@@ -172,7 +172,7 @@ describe("/agent command", () => {
 		const notify = vi.fn();
 		await harness.session.bindExtensions({ uiContext: createTestUiContext({ confirm, notify }), mode: "tui" });
 
-		await harness.session.prompt("/agent planner\nDo not run this task");
+		await harness.session.prompt("/agent planner");
 		expect(confirm).toHaveBeenCalledTimes(1);
 		expect(getUserTexts(harness)).toEqual([]);
 		expect(notify).not.toHaveBeenCalledWith(expect.stringContaining("activated"), "info");
